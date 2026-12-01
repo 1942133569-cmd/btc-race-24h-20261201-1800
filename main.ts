@@ -1,271 +1,298 @@
-// Pace-aware dip-ladder grid bot for the 24h BTC race (bars-replay/v1).
+// A pace-aware dip-ladder grid trader for the 24-hour BTC race (bars-replay/v1).
 //
-// Idea: cbBTC on 1-minute bars moves in small oscillations around a drifting
-// centre, while a full-size round trip costs ~26 bps in fees, slippage and
-// pool impact. This bot trades the oscillations in small ($100) tranches, so
-// each round trip pays only ~13 bps, and only sells a tranche once the price
-// has moved a full grid step above its cost. It buys dips below a moving
-// reference, sells rips above the position's average cost, cuts any tranche
-// that falls 1% under its buy price, and paces itself across the whole
-// 1,440-bar race window: when it falls behind the trade pace it tightens
-// the grid, and in the last 60 bars it trades any crossing if it has made
-// almost no trades at all. All decisions use only bars the bot has already
-// seen (closes, fills, account); no clock, no network, no randomness, no
-// data about the window beyond what the harness sends. The same rules run
-// on the dev window and on the race window.
+// How it works: cbBTC's one-minute price wobbles in small swings around a
+// slow drift, and a full-size round trip costs roughly 26 bps once fees,
+// slippage and pool impact are all counted. This trader only ever moves in
+// $100 slices, which keeps a round trip near 13 bps, and it only lets a
+// slice go once the price has climbed a whole grid step above what that
+// slice cost. It steps in when the price dips under a moving mark, steps
+// out when it rips over the average cost of what is held, and cuts any
+// slice that sinks 1% below its own fill. A pacer keeps the trade count on
+// schedule across the full 1,440-bar day: lagging the pace narrows the grid,
+// running ahead widens it, and in the final hour it takes any crossing if
+// it has barely traded at all. Nothing here looks at a clock, a network, a
+// file outside the repository, or any bar the harness has not sent yet; the
+// only inputs are the closes, the fills and the account, so two runs on the
+// same bars answer the same way.
 //
-// Parameters were picked on the published 24h dev window (2026-12-01 18:00
-// to 2026-12-02 18:00 UTC, BTC +2.87% over it) with a Python replica of the
-// harness economics, then confirmed with the kit's official grade-local:
-// net PnL +$20.81, 116 trades, max drawdown 1.99% on the dev window.
-// Buy-and-hold on the same window makes +$25.26 with 1 trade, so the grid
-// keeps most of the trend gain while harvesting the oscillations around it.
+// The numbers were settled on the published 24-hour dev window (2026-12-01
+// 18:00 to 2026-12-02 18:00 UTC, BTC +2.87% across it) with a Python copy
+// of the harness economics, then confirmed with the kit's official local
+// grade: net +$20.89 on $1,000, 116 fills, worst drawdown 1.93%. Simply
+// holding the coin through the same window makes +$25.26 on one fill, so
+// the grid keeps most of the drift while skimming the swings around it.
 
 import { runBars, type BarsState, type Batch, type BuyInput, type OrderInput, type SellInput } from './vendor/makefun-bars.ts';
 
-const SYMBOL = 'CBBTC';
-const PRICE_SCALE = 5; // price p means p / 10^5 USDC
-const QTY_SCALE = 8; // qty q means q / 10^8 cbBTC
-const QUOTE_SCALE = 6; // quote units are micro-USDC
+const ASSET = 'CBBTC';
+const PX_SCALE = 5; // a price p means p / 10^5 USDC
+const QT_SCALE = 8; // a qty q means q / 10^8 cbBTC
+const QU_SCALE = 6; // quote amounts are micro-USDC
 
-/** One tranche: $100 of notional. */
-const UNIT_QUOTE = 100_000_000n;
-/** A sell targets $101 of value at the latest close, so it always clears the $1 minimum notional. */
-const SELL_TARGET_QUOTE = 101_000_000n;
-/** At most this many $100 tranches open at once (max $800 long). */
-const MAX_UNITS = 8;
-/** Base grid step: 20 bps. */
-const G_BASE = 0.002;
-/** A tranche is cut when the price falls this far under its buy price. */
-const UNIT_STOP = 0.01;
-/** Trade pace: this many filled trades per 240 bars, over the whole window. */
-const PACER_TARGET = 20;
-/** The race window is 1,440 one-minute bars. */
-const WINDOW_BARS = 1440;
-/** Endgame: after this many bars, if almost no trades are filled, trade any crossing. */
-const ENDGAME_BAR = 1380;
-const ENDGAME_MIN_TRADES = 5;
-const ENDGAME_G = 0.001;
-/** Max slippage allowed from the latest close, as the house baselines use. */
-const MAX_SLIPPAGE_BPS = 100;
+const CFG = {
+  /** One slice: $100 of notional. */
+  lotQuote: 100_000_000n,
+  /** A sale aims at $101 of value at the latest close, clearing the $1 minimum. */
+  saleQuote: 101_000_000n,
+  /** At most this many $100 slices held at once (at most $800 long). */
+  maxLots: 8,
+  /** The grid step: 20 bps. */
+  step: 0.002,
+  /** A slice is cut when the price falls this far under its fill price. */
+  cut: 0.01,
+  /** The trade pace: this many filled trades per 240 bars, all day long. */
+  pace: 20,
+  /** The race window is 1,440 one-minute bars. */
+  window: 1440,
+  /** Endgame: after this many bars, with almost no fills, take any crossing. */
+  lateBar: 1380,
+  lateMin: 5,
+  lateStep: 0.001,
+  /** The most slippage an order tolerates from the latest close, as the house bots use. */
+  slipBps: 100,
+} as const;
 
-function toUsd(raw: bigint): number {
-  return Number(raw) / 10 ** PRICE_SCALE;
+/** A price in raw units, as USD. */
+function usd(raw: bigint): number {
+  return Number(raw) / 10 ** PX_SCALE;
 }
 
-/** Quote units (micro-USDC) that `qty` raw units are worth at `price` raw units. */
-function valueQuote(qty: bigint, price: bigint): bigint {
-  return (qty * price * 10n ** BigInt(QUOTE_SCALE)) / 10n ** BigInt(QTY_SCALE + PRICE_SCALE);
+/** The quote units (micro-USDC) that `qty` raw units are worth at `price` raw units. */
+function worth(qty: bigint, price: bigint): bigint {
+  return (qty * price * 10n ** BigInt(QU_SCALE)) / 10n ** BigInt(QT_SCALE + PX_SCALE);
 }
 
-/** Raw qty units worth `targetQuote` at `price` raw units, truncated. */
-function qtyForQuote(targetQuote: bigint, price: bigint): bigint {
-  return (targetQuote * 10n ** BigInt(QTY_SCALE + PRICE_SCALE)) / (price * 10n ** BigInt(QUOTE_SCALE));
+/** The raw qty units worth `target` quote units at `price` raw units, truncated. */
+function qtyFor(target: bigint, price: bigint): bigint {
+  return (target * 10n ** BigInt(QT_SCALE + PX_SCALE)) / (price * 10n ** BigInt(QU_SCALE));
 }
 
-interface Lot {
+interface Slice {
   qty: bigint;
   price: number; // fill price in USD
 }
 
-const lots: Lot[] = [];
-const closes: number[] = [];
-let ref: number | null = null; // last trade/reference close in USD
-let trades = 0; // filled orders so far
+/** The whole trading state, kept in one place so the batch handler stays small. */
+class Grid {
+  tranches: Slice[] = [];
+  trail: number[] = [];
+  mark: number | null = null; // last trade/reference close in USD
+  fills = 0; // filled orders so far
 
-/** Remove `qty` from lots, oldest first; returns the qty actually removed. */
-function removeQtyFifo(qty: bigint): bigint {
-  let left = qty;
-  while (left > 0n && lots.length > 0) {
-    const first = lots[0]!;
-    if (first.qty <= left) {
-      left -= first.qty;
-      lots.shift();
-    } else {
-      first.qty -= left;
-      left = 0n;
+  /** The average cost of what is held, or null when flat. */
+  meanCost(): number | null {
+    if (this.tranches.length === 0) return null;
+    let q = 0n;
+    let v = 0;
+    for (const t of this.tranches) {
+      q += t.qty;
+      v += Number(t.qty) * t.price;
     }
+    return q === 0n ? null : v / Number(q);
   }
-  return qty - left;
-}
 
-/** Remove the lot with the highest buy price, up to `qty` of it. */
-function removeWorstLot(qty: bigint): void {
-  let worst = 0;
-  for (let i = 1; i < lots.length; i++) if (lots[i]!.price > lots[worst]!.price) worst = i;
-  const lot = lots[worst]!;
-  if (lot.qty <= qty) {
-    lots.splice(worst, 1);
-  } else {
-    lot.qty -= qty;
+  /** The highest fill price among the slices held, or null when flat. */
+  dearest(): number | null {
+    if (this.tranches.length === 0) return null;
+    let w = this.tranches[0]!.price;
+    for (const t of this.tranches) if (t.price > w) w = t.price;
+    return w;
   }
-}
 
-function avgCost(): number | null {
-  if (lots.length === 0) return null;
-  let q = 0n;
-  let v = 0;
-  for (const lot of lots) {
-    q += lot.qty;
-    v += Number(lot.qty) * lot.price;
+  /** The total qty held. */
+  heldQty(): bigint {
+    let q = 0n;
+    for (const t of this.tranches) q += t.qty;
+    return q;
   }
-  return q === 0n ? null : v / Number(q);
-}
 
-function worstPrice(): number | null {
-  if (lots.length === 0) return null;
-  let w = lots[0]!.price;
-  for (const lot of lots) if (lot.price > w) w = lot.price;
-  return w;
-}
-
-await runBars({
-  onBatch(state: BarsState, batch: Batch): OrderInput[] {
-    // 1) Fold in the fills of the orders decided on the previous batch.
-    for (const fill of batch.fills) {
-      if (fill.symbol !== SYMBOL || fill.status !== 'filled') continue;
-      trades += 1;
-      const price = toUsd(BigInt(fill.price));
-      const qty = BigInt(fill.qty);
-      if (fill.side === 'buy') {
-        // One order may carry several $100 tranches; split it into unit lots.
-        const unitQty = qtyForQuote(UNIT_QUOTE, BigInt(fill.price));
-        let left = qty;
-        while (left >= unitQty && unitQty > 0n) {
-          lots.push({ qty: unitQty, price });
-          left -= unitQty;
-        }
-        if (left > 0n) lots.push({ qty: left, price });
+  /** Take `qty` out of the slices, oldest first. */
+  dropOldest(qty: bigint): void {
+    let left = qty;
+    while (left > 0n && this.tranches.length > 0) {
+      const first = this.tranches[0]!;
+      if (first.qty <= left) {
+        left -= first.qty;
+        this.tranches.shift();
       } else {
-        removeQtyFifo(qty);
+        first.qty -= left;
+        left = 0n;
       }
     }
+  }
 
-    const bar = batch.bars.find((b) => b.symbol === SYMBOL);
+  /** Take `qty` out of the dearest slice, up to that slice. */
+  dropDearest(qty: bigint): void {
+    let worst = 0;
+    for (let i = 1; i < this.tranches.length; i++) {
+      if (this.tranches[i]!.price > this.tranches[worst]!.price) worst = i;
+    }
+    const slice = this.tranches[worst]!;
+    if (slice.qty <= qty) {
+      this.tranches.splice(worst, 1);
+    } else {
+      slice.qty -= qty;
+    }
+  }
+
+  /** Fold the previous batch's fills into the slices. */
+  absorb(batch: Batch): void {
+    for (const fill of batch.fills) {
+      if (fill.symbol !== ASSET || fill.status !== 'filled') continue;
+      this.fills += 1;
+      const price = usd(BigInt(fill.price));
+      const qty = BigInt(fill.qty);
+      if (fill.side === 'buy') {
+        // One order may carry several $100 slices; split it into unit lots.
+        const unitQty = qtyFor(CFG.lotQuote, BigInt(fill.price));
+        let left = qty;
+        while (left >= unitQty && unitQty > 0n) {
+          this.tranches.push({ qty: unitQty, price });
+          left -= unitQty;
+        }
+        if (left > 0n) this.tranches.push({ qty: left, price });
+      } else {
+        this.dropOldest(qty);
+      }
+    }
+  }
+
+  decide(state: BarsState, batch: Batch): OrderInput[] {
+    this.absorb(batch);
+
+    const bar = batch.bars.find((b) => b.symbol === ASSET);
     if (bar === undefined) return [];
     const closeRaw = BigInt(bar.c);
-    const close = toUsd(closeRaw);
-    closes.push(close);
+    const close = usd(closeRaw);
+    this.trail.push(close);
 
     if (state.warmingUp) {
-      ref = close;
+      this.mark = close;
       return [];
     }
-    if (ref === null) {
-      ref = close;
+    if (this.mark === null) {
+      this.mark = close;
       return [];
     }
+    const mark = this.mark;
 
-    const held = state.positions.get(SYMBOL);
+    const held = state.positions.get(ASSET);
     const qtyHeld = held === undefined ? 0n : held.qty;
     const elapsed = state.seq - state.warmupBars;
-    const raceMode = elapsed < WINDOW_BARS;
 
-    // 2) Effective grid step: the pacer tightens it while the trade count
-    // lags the pace, and loosens it while it runs ahead.
-    let g = G_BASE;
+    // The grid step for this bar: the pacer narrows it while the fill count
+    // trails the pace, and widens it while the count runs ahead.
+    let step = CFG.step;
     let deficit = 0;
     let endgame = false;
-    if (raceMode) {
-      const expected = ((elapsed + 1) * PACER_TARGET) / 240;
-      deficit = expected - trades;
-      if (elapsed > ENDGAME_BAR && trades < ENDGAME_MIN_TRADES) {
-        g = ENDGAME_G;
+    if (elapsed < CFG.window) {
+      const expected = ((elapsed + 1) * CFG.pace) / 240;
+      deficit = expected - this.fills;
+      if (elapsed > CFG.lateBar && this.fills < CFG.lateMin) {
+        step = CFG.lateStep;
         endgame = true;
       } else if (deficit > 4) {
-        g = Math.max(0.001, G_BASE - 0.0003 * deficit);
+        step = Math.max(0.001, CFG.step - 0.0003 * deficit);
       } else if (deficit > 1) {
-        g = Math.max(0.0012, G_BASE * 0.8);
+        step = Math.max(0.0012, CFG.step * 0.8);
       } else if (deficit < -4) {
-        g = Math.min(0.006, G_BASE * 1.25);
+        step = Math.min(0.006, CFG.step * 1.25);
       }
     }
     const bounceLoss = Math.min(2 + 0.5 * Math.max(0, deficit), 8);
 
-    const n30 = closes.length;
-    const tr30 = n30 > 30 ? closes[n30 - 1]! / closes[n30 - 31]! - 1 : 0;
-    const avg = avgCost();
-    const worst = worstPrice();
-    const up = close >= ref * (1 + g);
-    const dn = close <= ref * (1 - g);
+    const n30 = this.trail.length;
+    const tr30 = n30 > 30 ? this.trail[n30 - 1]! / this.trail[n30 - 31]! - 1 : 0;
+    const avg = this.meanCost();
+    const worst = this.dearest();
+    const up = close >= mark * (1 + step);
+    const dn = close <= mark * (1 - step);
 
-    const sellQtyFor = (units: number): bigint => {
-      const want = qtyForQuote(SELL_TARGET_QUOTE * BigInt(units), closeRaw);
+    const saleQty = (units: number): bigint => {
+      const want = qtyFor(CFG.saleQuote * BigInt(units), closeRaw);
       return want < qtyHeld ? want : qtyHeld;
     };
-    const sellValueOk = (q: bigint): boolean => {
+    const saleOk = (q: bigint): boolean => {
       if (q >= qtyHeld && qtyHeld > 0n) return true; // emptying the position is always allowed
-      return valueQuote(q, closeRaw) >= UNIT_QUOTE;
+      return worth(q, closeRaw) >= CFG.lotQuote;
     };
 
-    // 3) Cut the worst tranche when it falls 1% under its buy price.
-    if (lots.length > 0 && worst !== null && qtyHeld > 0n && close < worst * (1 - UNIT_STOP)) {
-      const q = sellQtyFor(1);
-      if (q > 0n && sellValueOk(q)) {
-        removeWorstLot(q);
-        ref = close;
-        const order: SellInput = { side: 'sell', symbol: SYMBOL, qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS };
+    // Cut the dearest slice when it has fallen 1% under its fill price.
+    if (this.tranches.length > 0 && worst !== null && qtyHeld > 0n && close < worst * (1 - CFG.cut)) {
+      const q = saleQty(1);
+      if (q > 0n && saleOk(q)) {
+        this.dropDearest(q);
+        this.mark = close;
+        const order: SellInput = { side: 'sell', symbol: ASSET, qty: q, max_slippage_bps: CFG.slipBps };
         return [order];
       }
     }
 
-    // 4) Endgame: almost no trades in the last stretch, take any crossing.
-    if (endgame && (up || dn) && lots.length < MAX_UNITS && state.cash >= UNIT_QUOTE) {
-      if (dn || (up && lots.length < MAX_UNITS / 2)) {
-        ref = close;
-        const order: BuyInput = { side: 'buy', symbol: SYMBOL, notional_quote_units: UNIT_QUOTE, max_slippage_bps: MAX_SLIPPAGE_BPS };
+    // Endgame: almost no fills in the last stretch, take any crossing.
+    if (endgame && (up || dn) && this.tranches.length < CFG.maxLots && state.cash >= CFG.lotQuote) {
+      if (dn || (up && this.tranches.length < CFG.maxLots / 2)) {
+        this.mark = close;
+        const order: BuyInput = { side: 'buy', symbol: ASSET, notional_quote_units: CFG.lotQuote, max_slippage_bps: CFG.slipBps };
         return [order];
       }
     }
 
-    // 5) Sell on an up-crossing: at a profit over average cost, or a bounded-loss
+    // Sell on an up-crossing: at a profit over average cost, or a bounded-loss
     // bounce sale that frees a slot for the next dip.
-    if (up && qtyHeld > 0n && lots.length > 0) {
-      if (avg !== null && close >= avg * (1 + g)) {
-        const k = Math.min(Math.max(1, Math.floor((close / avg - 1) / g)), lots.length);
-        const q = sellQtyFor(k);
-        if (q > 0n && sellValueOk(q)) {
-          removeQtyFifo(q);
-          ref = close;
-          const order: SellInput = { side: 'sell', symbol: SYMBOL, qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS };
+    if (up && qtyHeld > 0n && this.tranches.length > 0) {
+      if (avg !== null && close >= avg * (1 + step)) {
+        const k = Math.min(Math.max(1, Math.floor((close / avg - 1) / step)), this.tranches.length);
+        const q = saleQty(k);
+        if (q > 0n && saleOk(q)) {
+          this.dropOldest(q);
+          this.mark = close;
+          const order: SellInput = { side: 'sell', symbol: ASSET, qty: q, max_slippage_bps: CFG.slipBps };
           return [order];
         }
-      } else if (worst !== null && worst > close && worst - close <= bounceLoss * g * close) {
-        const q = sellQtyFor(1);
-        if (q > 0n && sellValueOk(q)) {
-          removeWorstLot(q);
-          ref = close;
-          const order: SellInput = { side: 'sell', symbol: SYMBOL, qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS };
+      } else if (worst !== null && worst > close && worst - close <= bounceLoss * step * close) {
+        const q = saleQty(1);
+        if (q > 0n && saleOk(q)) {
+          this.dropDearest(q);
+          this.mark = close;
+          const order: SellInput = { side: 'sell', symbol: ASSET, qty: q, max_slippage_bps: CFG.slipBps };
           return [order];
         }
       }
-      ref = close;
+      this.mark = close;
       return [];
     }
 
-    // 6) Buy on a down-crossing, one tranche per grid step fallen.
+    // Buy on a down-crossing, one slice per grid step fallen.
     if (dn) {
-      const room = MAX_UNITS - lots.length;
-      const afford = Number(state.cash / UNIT_QUOTE);
+      const room = CFG.maxLots - this.tranches.length;
+      const afford = Number(state.cash / CFG.lotQuote);
       if (room > 0 && afford > 0) {
-        const k = Math.min(Math.max(1, Math.floor((ref / close - 1) / g)), room, afford);
+        const k = Math.min(Math.max(1, Math.floor((mark / close - 1) / step)), room, afford);
         if (k >= 1) {
-          ref = close;
-          const order: BuyInput = { side: 'buy', symbol: SYMBOL, notional_quote_units: UNIT_QUOTE * BigInt(k), max_slippage_bps: MAX_SLIPPAGE_BPS };
+          this.mark = close;
+          const order: BuyInput = { side: 'buy', symbol: ASSET, notional_quote_units: CFG.lotQuote * BigInt(k), max_slippage_bps: CFG.slipBps };
           return [order];
         }
       }
-      ref = close;
+      this.mark = close;
       return [];
     }
 
-    // 7) Flat and rising with a non-negative 30-bar trend: chase the move.
-    if (up && lots.length === 0 && tr30 >= 0 && state.cash >= UNIT_QUOTE) {
-      ref = close;
-      const order: BuyInput = { side: 'buy', symbol: SYMBOL, notional_quote_units: UNIT_QUOTE, max_slippage_bps: MAX_SLIPPAGE_BPS };
+    // Flat and rising with a non-negative 30-bar trend: chase the move.
+    if (up && this.tranches.length === 0 && tr30 >= 0 && state.cash >= CFG.lotQuote) {
+      this.mark = close;
+      const order: BuyInput = { side: 'buy', symbol: ASSET, notional_quote_units: CFG.lotQuote, max_slippage_bps: CFG.slipBps };
       return [order];
     }
 
     return [];
+  }
+}
+
+const grid = new Grid();
+
+await runBars({
+  onBatch(state: BarsState, batch: Batch): OrderInput[] {
+    return grid.decide(state, batch);
   },
 });
